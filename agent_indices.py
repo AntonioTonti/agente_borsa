@@ -119,15 +119,16 @@ def update_history(ticker: str, current_price: float):
 # ============================================================================
 def main():
     if not os.path.exists(CONFIG_FILE):
-        print(f"File {CONFIG_FILE} non trovato.")
+        print(f"❌ File {CONFIG_FILE} non trovato.")
         return
 
     df_titoli = pd.read_csv(CONFIG_FILE)
     # Filtra solo gli INDICI
-    indici_df = df_titoli[df_titoli['tipo'] == 'INDICI']
+    indici_df = df_titoli[df_titoli['tipo'].str.upper() == 'INDICI']
     
+    print(f"🔎 Trovati {len(indici_df)} indici da analizzare.")
     if indici_df.empty:
-        print("Nessun indice trovato in titoli.csv")
+        print("❌ Nessun indice trovato in titoli.csv con categoria 'INDICI'. Controlla il file!")
         return
 
     report_lines = []
@@ -136,18 +137,21 @@ def main():
         ticker = row['codice']
         desc = row['descrizione']
         
-        print(f"Analisi di {ticker}...")
+        print(f"⏳ Analisi di {ticker}...")
         try:
             # Scarica dati
             df = yf.download(ticker, period="1y", interval="1d", progress=False)
-            if len(df) < LOOKBACK_CANDLES:
-                print(f"Dati insufficienti per {ticker}")
+            print(f"📊 Scaricate {len(df)} candele per {ticker}")
+            
+            if len(df) < 31: # Se non ha almeno 31 candele non possiamo fare le medie
+                print(f"⚠️ Dati insufficienti per {ticker} (trovate {len(df)} candele, servono almeno 31)")
                 continue
                 
             df = df.tail(LOOKBACK_CANDLES)
             
             # Calcola score
             score, signals = calculate_indices_score(df)
+            print(f"✅ Score calcolato per {ticker}: {score}")
             
             # Salva nel database storico
             update_history(ticker, float(df['Close'].iloc[-1]))
@@ -156,18 +160,25 @@ def main():
             emoji_score = "🟢" if score > 0 else ("🔴" if score < 0 else "⚪")
             report_lines.append(f"🔹 [{ticker}](https://antoniotonti.github.io/agente_borsa/indici.html) - {desc}")
             report_lines.append(f"├ {emoji_score} Score: {score:+d}")
-            report_lines.append(f"└ Dettagli: {', '.join(signals[:2])}...") # Mostra solo i primi 2 segnali per non fare messaggi lunghissimi
+            report_lines.append(f"└ Dettagli: {', '.join(signals[:2])}...") 
             
         except Exception as e:
-            print(f"Errore su {ticker}: {e}")
+            print(f"❌ Errore su {ticker}: {e}")
 
     # Invio Telegram
+    print(f"📨 Preparazione invio Telegram. Messaggi da inviare: {len(report_lines)}")
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID and report_lines:
         message = "📊 *Report Indici*\n\n" + "\n".join(report_lines)
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
         payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown", "disable_web_page_preview": True}
-        requests.post(url, json=payload)
-        print("Report Telegram inviato!")
-
-if __name__ == "__main__":
-    main()
+        
+        response = requests.post(url, json=payload)
+        if response.status_code == 200:
+            print("✅ Report Telegram inviato con successo!")
+        else:
+            print(f"❌ Errore invio Telegram: {response.status_code} - {response.text}")
+    else:
+        if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+            print("❌ Mancano TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID nei secrets di GitHub.")
+        if not report_lines:
+            print("❌ Nessun dato raccolto, messaggio non inviato.")
