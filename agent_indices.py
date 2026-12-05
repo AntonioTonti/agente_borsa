@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import time
 import json
 import yfinance as yf
 import pandas as pd
@@ -14,8 +15,6 @@ from analysis_utils import calculate_heikin_ashi
 # ============================================================================
 CONFIG_FILE = "titoli.csv"
 HISTORY_FILE = "data_state/indici_history.json"
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 LOOKBACK_CANDLES = 150
 
 os.makedirs("data_state", exist_ok=True)
@@ -64,7 +63,6 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
         signals.append("🔴 Trend: EMA10 > MA31 (-25)")
 
     # 3. Cambio Colore Heikin Ashi (25%)
-    # Verifichiamo le ultime 3 candele
     colors = np.where(ha['HA_Close'] > ha['HA_Open'], 'green', 'red')
     last_3_colors = colors[-3:]
     
@@ -99,7 +97,6 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
 # GESTIONE DATI E SALVATAGGIO
 # ============================================================================
 def update_history(ticker: str, current_price: float):
-    """Salva lo snapshot delle 13:00 nel file JSON."""
     history = {}
     if os.path.exists(HISTORY_FILE):
         with open(HISTORY_FILE, "r") as f:
@@ -115,15 +112,43 @@ def update_history(ticker: str, current_price: float):
         json.dump(history, f, indent=4)
 
 # ============================================================================
+# TELEGRAM (Metodo Kenzo)
+# ============================================================================
+def send_telegram_message(token: str, chat_id: str, text: str) -> bool:
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {
+        "chat_id": chat_id, 
+        "text": text,
+        "parse_mode": "Markdown", 
+        "disable_web_page_preview": True,
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.status_code != 200:
+            print(f"❌ Errore Telegram ({resp.status_code}): {resp.text}")
+            return False
+        else:
+            print("   ✅ Messaggio Telegram inviato con successo!")
+            return True
+    except Exception as e:
+        print(f"❌ Errore Telegram: {e}")
+        return False
+
+# ============================================================================
 # MAIN
 # ============================================================================
 def main():
+    start_time = time.time()
+    print("=" * 60)
+    print("📊 AGENTE INDICI - ANALISI GIORNALIERA")
+    print(f"Avvio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
+    print("=" * 60)
+
     if not os.path.exists(CONFIG_FILE):
         print(f"❌ File {CONFIG_FILE} non trovato.")
         return
 
     df_titoli = pd.read_csv(CONFIG_FILE)
-    # Filtra solo gli INDICI
     indici_df = df_titoli[df_titoli['tipo'].str.upper() == 'INDICI']
     
     print(f"🔎 Trovati {len(indici_df)} indici da analizzare.")
@@ -139,46 +164,56 @@ def main():
         
         print(f"⏳ Analisi di {ticker}...")
         try:
-            # Scarica dati
-            df = yf.download(ticker, period="1y", interval="1d", progress=False)
+            # Utilizziamo yf.Ticker().history come in Kenzo per evitare problemi di MultiIndex
+            tk = yf.Ticker(ticker)
+            df = tk.history(period="1y", interval="1d", auto_adjust=True)
+            
+            # Pulisce il MultiIndex se presente
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+                
+            df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
             print(f"📊 Scaricate {len(df)} candele per {ticker}")
             
-            if len(df) < 31: # Se non ha almeno 31 candele non possiamo fare le medie
+            if len(df) < 31:
                 print(f"⚠️ Dati insufficienti per {ticker} (trovate {len(df)} candele, servono almeno 31)")
                 continue
                 
             df = df.tail(LOOKBACK_CANDLES)
             
-            # Calcola score
             score, signals = calculate_indices_score(df)
             print(f"✅ Score calcolato per {ticker}: {score}")
             
-            # Salva nel database storico
             update_history(ticker, float(df['Close'].iloc[-1]))
 
-            # Formatta il messaggio
             emoji_score = "🟢" if score > 0 else ("🔴" if score < 0 else "⚪")
-            report_lines.append(f"🔹 [{ticker}](https://antoniotonti.github.io/agente_borsa/indici.html) - {desc}")
-            report_lines.append(f"├ {emoji_score} Score: {score:+d}")
-            report_lines.append(f"└ Dettagli: {', '.join(signals[:2])}...") 
+            url = "https://antoniotonti.github.io/agente_borsa/indici.html"
+            
+            # Struttura pulita per Telegram
+            report_lines.append(f"🔹 [{ticker}]({url}) - *{desc}*")
+            report_lines.append(f"   ├ {emoji_score} Score: `{score:+d}`")
+            report_lines.append(f"   └ Dettagli: {', '.join(signals[:2])}...")
+            report_lines.append("")
             
         except Exception as e:
             print(f"❌ Errore su {ticker}: {e}")
+        time.sleep(0.5)
 
     # Invio Telegram
-    print(f"📨 Preparazione invio Telegram. Messaggi da inviare: {len(report_lines)}")
-    if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID and report_lines:
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    
+    if token and chat_id and report_lines:
+        print("\n📩 Preparazione invio Telegram...")
         message = "📊 *Report Indici*\n\n" + "\n".join(report_lines)
-        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown", "disable_web_page_preview": True}
-        
-        response = requests.post(url, json=payload)
-        if response.status_code == 200:
-            print("✅ Report Telegram inviato con successo!")
-        else:
-            print(f"❌ Errore invio Telegram: {response.status_code} - {response.text}")
+        send_telegram_message(token, chat_id, message)
     else:
-        if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        if not token or not chat_id:
             print("❌ Mancano TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID nei secrets di GitHub.")
         if not report_lines:
             print("❌ Nessun dato raccolto, messaggio non inviato.")
+            
+    print(f"\n🏁 Completato in {time.time() - start_time:.1f}s")
+
+if __name__ == "__main__":
+    main()
