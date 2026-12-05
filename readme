@@ -1,36 +1,31 @@
-* **Calcolo integrato Multi-Timeframe** (1D Daily + 1H Intraday / Flash)
-* **Nuovo Algoritmo di Scoring ponderato a 11 fattori** (EMA10/MA31, Delta, Trend Stima, Rating Analisti, Heikin Ashi Forza/Stato, ZigZag, Volumi, RSI, MACD)
-* **Generazione automatica di dashboard web HTML** statiche (hosting via GitHub Pages)
-* **Formattazione dei report Telegram** strutturata su due livelli sotto il ticker (`1D Daily` e `1H Intraday`), ordinata in base allo Score Daily
-
----
-
 ```markdown
 # 📊 Agente di Borsa - Sistema di Analisi Tecnica Multi-Timeframe
 
-Un sistema automatizzato in Python per l'analisi tecnica multi-timeframe di titoli azionari. Integra algoritmi di scoring ponderati su time frame giornalieri (1D) e orari (1H), invia report formattati via Telegram e genera automaticamente pagine web HTML flash di approfondimento con hosting via GitHub Pages.
+Un sistema automatizzato in Python per l'analisi tecnica multi-timeframe di titoli azionari. Integra algoritmi di scoring ponderati su time frame giornalieri (1D) e orari (1H), invia report formattati via Telegram e genera automaticamente pagine web HTML di approfondimento con hosting via GitHub Pages. 
+
+Include moduli separati per la gestione del **Portafoglio/Watchlist (Agente Kenzo)**, degli **ETF (Agente ETF)** e degli **Indici (Agente Indici)**.
 
 ---
 
 ## 📁 Struttura del Progetto
 
-
-```
-
+```text
 agente_borsa/
 ├── .github/workflows/         # Automazioni GitHub Actions
 │   ├── trading_daily.yml      # Esecuzione analisi Daily & Flash (orari di borsa)
-│   └── trading_weekly.yml     # Esecuzione analisi settimanale (Venerdì chiusura)
-├── titoli.csv                 # Database dei titoli (Portafoglio + Watchlist)
+│   ├── trading_weekly.yml     # Esecuzione analisi settimanale (Venerdì chiusura)
+│   └── indices_daily.yml      # Esecuzione analisi Indici (ore 13:00)
+├── titoli.csv                 # Database dei titoli (Portafoglio, Watchlist, ETF, INDICI)
 ├── config.txt                 # Soglie di raccomandazione personalizzate
 ├── config.py                  # Parametri e costanti di sistema
 ├── analysis_utils.py          # Helper matematici, Heikin Ashi e stime di trend
-├── web_generator.py           # Generatore autonomo di dashboard HTML
+├── web_generator.py           # Generatore autonomo di dashboard HTML singole
+├── generate_indices_charts.py # Generatore di pagine HTML storico per gli Indici
 ├── agent_daily.py             # Engine di analisi Flash (1D Daily + 1H Intraday)
 ├── agent_weekly.py            # Engine di analisi settimanale (Medio/Lungo termine)
+├── agent_indices.py           # Engine di analisi dedicato agli indici (Score a 4 fattori)
 ├── requirements.txt           # Dipendenze Python
 └── README.md                  # Documentazione del progetto
-
 ```
 
 ---
@@ -55,30 +50,48 @@ L'analisi giornaliera combina **11 fattori tecnici e di mercato** normalizzati i
 
 ---
 
+## 🏛️ Agente Indici (Logica Dedicata)
+
+L'agente `agent_indices.py` è progettato per analizzare esclusivamente gli indici di mercato (es. FTSEMIB, Dow Jones, Future S&P500) inseriti nel file `titoli.csv` con la categoria `INDICI`. Lo score viene calcolato su una finestra di 150 candele daily, utilizzando una logica a **4 fattori** (peso 25% ciascuno) e partendo da un valore neutro di 0.500:
+
+1. **Forza Heikin Ashi:** Corpo attuale vs media dei corpi delle ultime 30 candele.
+2. **Incrocio Medie:** Posizionamento MA31 rispetto a EMA10. (MA31 > EMA10 = +25%, EMA10 > MA31 = -25%).
+3. **Cambio Colore Heikin Ashi:** Rilevamento di cambi di colore o conferme (3 candele verdi/rosse consecutive).
+4. **Prezzo vs Medie:** Prezzo sopra entrambe le medie (+25%), sotto entrambe (-25%), in mezzo (0%).
+
+*Nota: Lo score finale viene "clampato" tra `0.001` e `0.999` per evitare problemi di visualizzazione sui grafici.*
+
+---
+
 ## ⏱️ Analisi Multi-Timeframe (1D Daily & 1H Intraday)
 
-L'engine `analyze_df_engine` elabora autonomamente due orizzonti temporali:
+L'engine `analyze_df_engine` (usato negli agenti principali) elabora autonomamente due orizzonti temporali:
 1. **Timeframe 1D (Daily):** Dati storici a 6 mesi per identificare il trend primario.
 2. **Timeframe 1H (Intraday):** Dati orari a 1 mese per cogliere punti di ingresso/uscita e forza intraday.
 
 ### 📱 Formato Report Telegram
-I report inviati tramite bot Telegram sono ordinati primariamente per **Score Daily descrescente** e presentano una struttura compatta a due righe indentate con link diretto alla reportistica HTML:
+I report inviati tramite bot Telegram sono ordinati primariamente per **Score decrescente**. 
+* Per gli agenti principali (Kenzo/ETF), la struttura è compatta a più righe con dettaglio dei segnali, Target, Stop Loss e link alla reportistica.
+* Per l'Agente Indici, il messaggio mostra il punteggio e i 4 componenti che lo hanno generato:
 
 ```text
-🔹 [STM](https://antoniotonti.github.io/agente_borsa/flash/STM.html) - STMicroelectronics (+1.85%)
-├ 📈 1D Daily: 🟢 Score: 0.785
-└ ⚡ 1H Intraday: 🟢 Score: 0.650
+📊 Report Indici
 
+🔹 [ES=F](https://antoniotonti.github.io/agente_borsa/indici/ES=F.html) - Future S&P500
+   ├ 🔴 Score: 0.001
+   ├ 🔴 HA Forza: Corpo < media 30gg (-25%)
+   ├ 🟢 Trend: MA31 > EMA10 (+25%)
+   ├ 🔴 HA Colore: Cambio Verde->Rosso (-25%)
+   └ 🔴 Prezzo: Sotto entrambe le medie (-25%)
 ```
 
 ---
 
 ## 🌐 Dashboard Web Statiche (GitHub Pages)
 
-Durante ogni esecuzione, il modulo `web_generator.py` crea pagine HTML dedicate per ciascun titolo analizzato.
-
-* **URL di consultazione:** `https://<user>.github.io/agente_borsa/flash/<TICKER>.html`
-* **Contenuto:** Grafici interattivi, elenco dettagliato dei segnali rilevati, livelli di supporto/resistenza, Target Price e Stop Loss stimati.
+Durante ogni esecuzione, i vari moduli generano pagine HTML dedicate:
+* **Pagine Singole:** `web_generator.py` crea pagine per ciascun titolo/indice (es. `docs/kenzo/STM.html` o `docs/indici/FTSEMIB.MI.html`). Contengono grafici interattivi a candele, volumi, RSI e lista dei segnali.
+* **Pagine Storiche:** `generate_indices_charts.py` (e script analoghi) generano pagine riepilogative (es. `docs/storico_indici.html`) con i grafici dell'andamento dello Score nel tempo, complete di linee guida BUY (>0.60) e SELL (<0.40).
 
 ---
 
@@ -90,14 +103,17 @@ Formato del file CSV per il tracciamento dei titoli:
 
 ```csv
 codice,tipo,descrizione
-STM.MI,PORTFOLIO,STMicroelectronics N.V.
-PRY.MI,WATCHLIST,Prysmian S.p.A.
-BYD,WATCHLIST,BYD Co. Ltd.
-
+STM.MI,WATCHLIST,STMicroelectronics N.V.
+XBRMIB.MI,ETF,FTSE MIB-2x
+FTSEMIB.MI,INDICI,FTSEMIB
+^DJI,INDICI,Dow Jones
+ES=F,INDICI,Future S&P500
 ```
 
 * `PORTFOLIO`: Titoli in possesso (report dedicato).
 * `WATCHLIST`: Titoli sotto osservazione per opportunità.
+* `ETF`: Titoli a leva o panieri.
+* `INDICI`: Indici di mercato analizzati con la logica dedicata a 4 fattori.
 
 ### **2. Parametri di Esecuzione (`config.py`)**
 
@@ -107,7 +123,6 @@ DAILY_INTERVAL = "1d"      # Timeframe giornaliero
 HOURLY_PERIOD = "1mo"      # Periodo dati per l'intraday
 HOURLY_INTERVAL = "1h"     # Timeframe orario
 DAILY_MIN_POINTS = 31      # Punti minimi per calcolo MA31
-
 ```
 
 ---
@@ -115,41 +130,36 @@ DAILY_MIN_POINTS = 31      # Punti minimi per calcolo MA31
 ## 🚀 Setup e Installazione
 
 ### **1. Clonazione Repository**
-
 ```bash
-git clone [https://github.com/AntonioTonti/agente_borsa.git](https://github.com/AntonioTonti/agente_borsa.git)
+git clone https://github.com/AntonioTonti/agente_borsa.git
 cd agente_borsa
-
 ```
 
 ### **2. Installazione Dipendenze**
-
 ```bash
 pip install -r requirements.txt
-
 ```
 
 ### **3. Esecuzione Test in Locale**
-
 ```bash
-# Esecuzione Analisi Flash (Daily 1D + Intraday 1H)
+# Esecuzione Analisi Flash
 python agent_daily.py
 
-# Esecuzione Analisi Settimanale
-python agent_weekly.py
+# Esecuzione Agente Kenzo (Portafoglio/Watchlist)
+python agent_kenzo.py
 
+# Esecuzione Agente Indici
+python agent_indices.py
+python generate_indices_charts.py
 ```
 
 ### **4. Configurazione GitHub Actions & Telegram**
 
 Per abilitare l'invio automatico dei report su Telegram:
-
-1. Va su **Repository Settings → Secrets and variables → Actions**.
+1. Vai su **Repository Settings → Secrets and variables → Actions**.
 2. Aggiungi i secret:
-* `TELEGRAM_BOT_TOKEN`: Il token fornito da BotFather.
-* `TELEGRAM_CHAT_ID`: L'ID della chat o canale di destinazione.
-
-
+   * `TELEGRAM_BOT_TOKEN`: Il token fornito da BotFather.
+   * `TELEGRAM_CHAT_ID`: L'ID della chat o canale di destinazione.
 
 ---
 
@@ -159,8 +169,8 @@ Per abilitare l'invio automatico dei report su Telegram:
 
 **Autore:** Antonio Tonti
 
-**Versione:** 3.0 (Engine Multi-Timeframe + Multi-Factor Score + HTML Generator)
-
+**Versione:** 4.0 (Aggiunto Agente Indici, refactoring DB, ottimizzazione workflow)
 ```
 
-```
+
+Fammi sapere se nei prossimi giorni di test noti qualcosa che non va o se vuoi fare pulizia di quei file vecchi (come `agent_flash.py.old`). In bocca al lupo per i tuoi test e buon trading! 📈
