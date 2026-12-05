@@ -1,187 +1,146 @@
 #!/usr/bin/env python3
 import os
-import yfinance as yf
+import sqlite3
 import pandas as pd
-import numpy as np
-import ta
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-from analysis_utils import calculate_heikin_ashi
+import sys
+
+sys.path.append('.')
+from config import load_titoli_csv
 
 BASE_DOCS_DIR = "docs"
-CONFIG_FILE = "titoli.csv"
+INDICI_DB = "indici_history.db"
 
-def calculate_historical_score(df: pd.DataFrame) -> list:
-    """Calcola lo score giorno per giorno per creare la linea storica."""
-    if len(df) < 31:
-        return []
-    
-    ha = calculate_heikin_ashi(df)
-    close = df['Close'].squeeze()
-    ema10 = ta.trend.ema_indicator(close, window=10)
-    ma31 = ta.trend.sma_indicator(close, window=31)
-    
-    scores = []
-    
-    # Iniziamo dal giorno 30 (quando le medie iniziano ad avere dati validi)
-    for i in range(30, len(df)):
-        current_price = close.iloc[i]
-        current_ema10 = ema10.iloc[i]
-        current_ma31 = ma31.iloc[i]
+BUY_THRESHOLD = 0.60
+SELL_THRESHOLD = 0.40
+MAX_DAYS_HISTORY = 60 
+
+def get_data_from_db(db_path: str, categoria: str) -> pd.DataFrame:
+    if not os.path.exists(db_path):
+        print(f"⚠️ DB non trovato: {db_path}")
+        return pd.DataFrame()
+
+    try:
+        conn = sqlite3.connect(db_path)
+        query = f"""
+            SELECT ticker, timestamp_emissione, score 
+            FROM previsioni 
+            WHERE categoria = ? 
+              AND timestamp_emissione >= datetime('now', '-{MAX_DAYS_HISTORY} days')
+            ORDER BY timestamp_emissione ASC
+        """
+        df = pd.read_sql_query(query, conn, params=(categoria,))
+        conn.close()
         
-        score = 0
-        
-        # 1. Forza Heikin Ashi (25%)
-        ha_body = (ha['HA_Close'] - ha['HA_Open']).abs()
-        current_body = ha_body.iloc[i]
-        # Media delle ultime 30 candele fino al giorno i
-        start_avg_idx = max(0, i - 30)
-        avg_body = ha_body.iloc[start_avg_idx:i].mean() 
-        
-        if pd.notna(current_body) and pd.notna(avg_body) and avg_body > 0:
-            if current_body > avg_body:
-                score += 25
-            else:
-                score -= 25
-                
-        # 2. Incrocio Medie (25%)
-        if pd.notna(current_ma31) and pd.notna(current_ema10):
-            if current_ma31 > current_ema10:
-                score += 25
-            else:
-                score -= 25
-                
-        # 3. Cambio Colore Heikin Ashi (25%)
-        colors = np.where(ha['HA_Close'] > ha['HA_Open'], 'green', 'red')
-        if i >= 2:
-            last_3 = colors[i-2:i+1]
-            if list(last_3) == ['green', 'green', 'green']:
-                score += 25
-            elif list(last_3) == ['red', 'red', 'red']:
-                score -= 25
-            elif last_3[-1] == 'green' and last_3[-2] == 'red':
-                score += 25
-            elif last_3[-1] == 'red' and last_3[-2] == 'green':
-                score -= 25
-                
-        # 4. Prezzo vs Medie (25%)
-        if pd.notna(current_ema10) and pd.notna(current_ma31):
-            if current_price > current_ema10 and current_price > current_ma31:
-                score += 25
-            elif current_price < current_ema10 and current_price < current_ma31:
-                score -= 25
-                
-        scores.append(score)
-        
-    return scores
+        if not df.empty:
+            df['timestamp_emissione'] = pd.to_datetime(df['timestamp_emissione'])
+            df['data'] = df['timestamp_emissione'].dt.date
+            df = df.drop_duplicates(subset=['ticker', 'data'], keep='last')
+            df = df.drop(columns=['data'])
+            
+        return df
+    except Exception as e:
+        print(f"❌ Errore lettura DB {db_path} ({categoria}): {e}")
+        return pd.DataFrame()
 
-def generate_indices_dashboard():
-    if not os.path.exists(CONFIG_FILE):
-        print("File titoli.csv non trovato.")
-        return
+def create_multi_chart_page(df: pd.DataFrame, title: str, filename: str, descriptions: dict) -> str:
+    if df.empty:
+        print(f"⚠️ Nessun dato per {title}. Salto la generazione.")
+        return ""
 
-    df_titoli = pd.read_csv(CONFIG_FILE)
-    indici_df = df_titoli[df_titoli['tipo'].str.upper() == 'INDICI']
+    charts_html = ""
     
-    if indici_df.empty:
-        print("Nessun indice trovato in titoli.csv")
-        return
-
-    num_indices = len(indici_df)
-    # Crea una griglia di subplots: 1 colonna, N righe
-    fig = make_subplots(
-        rows=num_indices, 
-        cols=1, 
-        shared_xaxes=False, 
-        vertical_spacing=0.1,
-        subplot_titles=[f"{row['codice']} - {row['descrizione']}" for _, row in indici_df.iterrows()]
-    )
-    
-    row_idx = 1
-    for _, row in indici_df.iterrows():
-        ticker = row['codice']
-        print(f"Generazione grafico per {ticker}...")
+    for ticker in df['ticker'].unique():
+        ticker_df = df[df['ticker'] == ticker].copy()
+        ticker_df = ticker_df.sort_values(by='timestamp_emissione')
         
-        try:
-            # Scarichiamo 6 mesi di storico
-            tk = yf.Ticker(ticker)
-            df = tk.history(period="6mo", interval="1d", auto_adjust=True)
-            
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            df = df[['Open', 'High', 'Low', 'Close', 'Volume']].dropna()
-            
-            if len(df) < 31:
-                print(f"Dati insufficienti per {ticker}")
-                continue
-                
-            # Calcola score storici
-            scores = calculate_historical_score(df)
-            
-            # Allinea le date (partono dal 31esimo giorno)
-            dates = df.index[30:]
-            
-            # Aggiungi linea dello score
-            fig.add_trace(go.Scatter(
-                x=dates, 
-                y=scores, 
-                mode='lines+markers', 
-                name=ticker,
-                line=dict(color='#00bcd4', width=2),
-                marker=dict(size=4)
-            ), row=row_idx, col=1)
-            
-            # Aggiungi linee BUY / SELL / NEUTRALE
-            fig.add_hline(y=25, line_dash="dash", line_color="green", annotation_text="BUY (>25)", annotation_position="bottom right", row=row_idx, col=1)
-            fig.add_hline(y=0, line_dash="dot", line_color="gray", row=row_idx, col=1)
-            fig.add_hline(y=-25, line_dash="dash", line_color="red", annotation_text="SELL (<-25)", annotation_position="top right", row=row_idx, col=1)
-            
-            # Imposta i limiti dell'asse Y per far vedere bene l'oscillazione
-            fig.update_yaxes(range=[-110, 110], row=row_idx, col=1, title_text="Score (-100/+100)")
-            
-        except Exception as e:
-            print(f"Errore su {ticker}: {e}")
-            
-        row_idx += 1
+        desc = descriptions.get(ticker, ticker)
+        chart_title = f"<b>{ticker}</b> - {desc}"
+        
+        fig = go.Figure()
 
-    # Aggiorna il layout per il tema scuro
-    fig.update_layout(
-        title="Andamento Indici - Storico Score",
-        template="plotly_dark",
-        height=400 * num_indices, # Altezza dinamica in base al numero di indici
-        showlegend=False,
-        paper_bgcolor="#1e1e1e",
-        plot_bgcolor="#1e1e1e"
-    )
+        fig.add_trace(go.Scatter(
+            x=ticker_df['timestamp_emissione'],
+            y=ticker_df['score'],
+            mode='lines+markers',
+            name=ticker,
+            line=dict(width=2, color='#00d2ff'), 
+            marker=dict(size=6, color='#00d2ff') 
+        ))
+
+        fig.add_hline(y=BUY_THRESHOLD, line_dash="dash", line_color="#00ff00", 
+                      annotation_text="BUY (>0.60)", annotation_position="top left")
+        fig.add_hline(y=SELL_THRESHOLD, line_dash="dash", line_color="#ff3333", 
+                      annotation_text="SELL (<0.40)", annotation_position="bottom left")
+
+        if len(ticker_df) == 1:
+            data_unica = ticker_df['timestamp_emissione'].iloc[0]
+            fig.update_xaxes(range=[data_unica - pd.Timedelta(hours=12), data_unica + pd.Timedelta(hours=12)])
+
+        fig.update_layout(
+            title=dict(text=chart_title, font=dict(size=20)),
+            xaxis_title="Data",
+            yaxis_title="Score (0.0 - 1.0)",
+            yaxis=dict(range=[0.0, 1.0]),
+            template="plotly_dark",
+            height=600, 
+            margin=dict(l=40, r=40, t=60, b=40)
+        )
+
+        charts_html += f'<div class="chart-container">{fig.to_html(include_plotlyjs="cdn", full_html=False)}</div>'
+
+    out_dir = os.path.join(BASE_DOCS_DIR)
+    os.makedirs(out_dir, exist_ok=True)
+    file_path = os.path.join(out_dir, filename)
     
-    chart_html = fig.to_html(include_plotlyjs='cdn', full_html=False)
-
     html_content = f"""<!DOCTYPE html>
 <html lang="it" data-bs-theme="dark">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard Indici</title>
+    <title>{title} - Storico Score</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body {{ background-color: #121212; color: white; padding: 20px; }}
+        .chart-container {{ 
+            background: #1e1e1e;
+            border-radius: 10px;
+            padding: 15px;
+            margin-bottom: 30px;
+            box-shadow: 0 4px 8px rgba(0,0,0,0.5);
+        }}
+        h1 {{ margin-bottom: 30px; text-align: center; }}
+    </style>
 </head>
-<body class="bg-dark text-light p-4">
+<body>
     <div class="container-fluid">
-        <h2 class="mb-4">📊 Dashboard Indici - Storico Score</h2>
-        <p class="text-muted">Grafico generato sullo storico giornaliero. Le linee tratteggiate indicano le soglie di acquisto (BUY) e vendita (SELL).</p>
-        
-        <div class="card p-3 mb-4">
-            {chart_html}
-        </div>
+        <h1>{title} - Storico Score</h1>
+        {charts_html}
     </div>
 </body>
 </html>"""
 
-    os.makedirs(BASE_DOCS_DIR, exist_ok=True)
-    file_path = os.path.join(BASE_DOCS_DIR, "indici.html")
-    
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(html_content)
-    print(f"Dashboard generata in: {file_path}")
+        
+    return f"https://antoniotonti.github.io/agente_borsa/{filename}"
+
+def main():
+    print("=" * 60)
+    print("📊 GENERAZIONE GRAFICI STORICI INDICI (Multi-Chart Giornaliero)")
+    print("=" * 60)
+
+    _, _, descriptions, _ = load_titoli_csv()
+
+    df_indici = get_data_from_db(INDICI_DB, "INDICI")
+    link_indici = create_multi_chart_page(df_indici, "Indici", "storico_indici.html", descriptions)
+    
+    if link_indici: 
+        print(f"✅ Generato Storico Indici: {link_indici}")
+    else:
+        print("ℹ️ Nessun dato storico per gli indici, grafico non generato.")
+
+    print("\n🏁 Completato.")
 
 if __name__ == "__main__":
-    generate_indices_dashboard()
+    main()
