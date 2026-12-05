@@ -1,45 +1,42 @@
 #!/usr/bin/env python3
 import os
 import time
-import json
 import yfinance as yf
 import pandas as pd
 import numpy as np
 import ta
 import requests
 from datetime import datetime
-from analysis_utils import calculate_heikin_ashi
+from analysis_utils import calculate_heikin_ashi, get_bullet
+from web_generator import generate_web_page
+from db_manager import set_db_path, init_db, save_previsione, direzione_da_score
 
 # ============================================================================
 # CONFIGURAZIONE
 # ============================================================================
 CONFIG_FILE = "titoli.csv"
-HISTORY_FILE = "data_state/indici_history.json"
+DB_PATH = "indici_history.db"
 LOOKBACK_CANDLES = 150
 
-os.makedirs("data_state", exist_ok=True)
-
 # ============================================================================
-# FUNZIONI DI CALCOLO SCORE
+# FUNZIONI DI CALCOLO SCORE (0.0 / 1.0)
 # ============================================================================
 def calculate_indices_score(df: pd.DataFrame) -> tuple:
-    """Calcola lo score da -100 a +100 basato sui 4 fattori richiesti."""
     if len(df) < 31:
-        return 0, []
+        return 0.5, []
 
     ha = calculate_heikin_ashi(df)
     close = df['Close'].squeeze()
     
-    # Medie
     ema10 = ta.trend.ema_indicator(close, window=10)
     ma31 = ta.trend.sma_indicator(close, window=31)
     
-    # Valori attuali
     current_price = close.iloc[-1]
     current_ema10 = ema10.iloc[-1]
     current_ma31 = ma31.iloc[-1]
     
-    score = 0
+    # Partiamo da 0.5 (neutro) e aggiungiamo/sottraiamo 0.25 per ogni fattore
+    score = 0.5
     signals = []
 
     # 1. Forza Heikin Ashi (25%)
@@ -48,88 +45,67 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
     avg_body = ha_body.iloc[-30:].mean()
     
     if current_body > avg_body:
-        score += 25
-        signals.append("🟢 HA Forza: Corpo attuale > media 30gg (+25)")
+        score += 0.25
+        signals.append("🟢 HA Forza: Corpo > media 30gg (+25%)")
     else:
-        score -= 25
-        signals.append("🔴 HA Forza: Corpo attuale < media 30gg (-25)")
+        score -= 0.25
+        signals.append("🔴 HA Forza: Corpo < media 30gg (-25%)")
 
-    # 2. Incrocio Medie (EMA10 vs MA31) (25%)
+    # 2. Incrocio Medie (25%)
     if current_ma31 > current_ema10:
-        score += 25
-        signals.append("🟢 Trend: MA31 > EMA10 (+25)")
+        score += 0.25
+        signals.append("🟢 Trend: MA31 > EMA10 (+25%)")
     else:
-        score -= 25
-        signals.append("🔴 Trend: EMA10 > MA31 (-25)")
+        score -= 0.25
+        signals.append("🔴 Trend: EMA10 > MA31 (-25%)")
 
     # 3. Cambio Colore Heikin Ashi (25%)
     colors = np.where(ha['HA_Close'] > ha['HA_Open'], 'green', 'red')
     last_3_colors = colors[-3:]
     
     if list(last_3_colors) == ['green', 'green', 'green']:
-        score += 25
-        signals.append("🟢 HA Colore: 3 candele verdi consecutive (Trend rialzista confermato) (+25)")
+        score += 0.25
+        signals.append("🟢 HA: 3 verdi consecutive (+25%)")
     elif list(last_3_colors) == ['red', 'red', 'red']:
-        score -= 25
-        signals.append("🔴 HA Colore: 3 candele rosse consecutive (Trend ribassista confermato) (-25)")
+        score -= 0.25
+        signals.append("🔴 HA: 3 rosse consecutive (-25%)")
     elif last_3_colors[-1] == 'green' and last_3_colors[-2] == 'red':
-        score += 25
-        signals.append("🟢 HA Colore: Cambio colore (Rosso -> Verde) (+25)")
+        score += 0.25
+        signals.append("🟢 HA: Cambio colore Rosso->Verde (+25%)")
     elif last_3_colors[-1] == 'red' and last_3_colors[-2] == 'green':
-        score -= 25
-        signals.append("🔴 HA Colore: Cambio colore (Verde -> Rosso) (-25)")
+        score -= 0.25
+        signals.append("🔴 HA: Cambio colore Verde->Rosso (-25%)")
     else:
-        signals.append("⚪ HA Colore: Nessun cambio rilevante (0)")
+        signals.append("⚪ HA: Nessun cambio (0%)")
 
     # 4. Prezzo vs Medie (25%)
     if current_price > current_ema10 and current_price > current_ma31:
-        score += 25
-        signals.append("🟢 Prezzo: Sopra entrambe le medie (+25)")
+        score += 0.25
+        signals.append("🟢 Prezzo: Sopra entrambe le medie (+25%)")
     elif current_price < current_ema10 and current_price < current_ma31:
-        score -= 25
-        signals.append("🔴 Prezzo: Sotto entrambe le medie (-25)")
+        score -= 0.25
+        signals.append("🔴 Prezzo: Sotto entrambe le medie (-25%)")
     else:
-        signals.append("⚪ Prezzo: In mezzo alle medie (0)")
+        signals.append("⚪ Prezzo: In mezzo alle medie (0%)")
 
-    return score, signals
-
-# ============================================================================
-# GESTIONE DATI E SALVATAGGIO
-# ============================================================================
-def update_history(ticker: str, current_price: float):
-    history = {}
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, "r") as f:
-            history = json.load(f)
+    # Clampiamo tra 0.0 e 1.0 per sicurezza
+    score = max(0.0, min(1.0, score))
     
-    if ticker not in history:
-        history[ticker] = {}
-        
-    today = datetime.now().strftime("%Y-%m-%d")
-    history[ticker][today] = current_price
-    
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(history, f, indent=4)
+    return round(score, 3), signals
 
 # ============================================================================
-# TELEGRAM (Metodo Kenzo)
+# TELEGRAM
 # ============================================================================
 def send_telegram_message(token: str, chat_id: str, text: str) -> bool:
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id, 
-        "text": text,
-        "parse_mode": "Markdown", 
-        "disable_web_page_preview": True,
-    }
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True}
     try:
         resp = requests.post(url, json=payload, timeout=15)
         if resp.status_code != 200:
             print(f"❌ Errore Telegram ({resp.status_code}): {resp.text}")
             return False
-        else:
-            print("   ✅ Messaggio Telegram inviato con successo!")
-            return True
+        print("   ✅ Messaggio Telegram inviato con successo!")
+        return True
     except Exception as e:
         print(f"❌ Errore Telegram: {e}")
         return False
@@ -143,6 +119,9 @@ def main():
     print("📊 AGENTE INDICI - ANALISI GIORNALIERA")
     print(f"Avvio: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
     print("=" * 60)
+
+    set_db_path(DB_PATH)
+    init_db()
 
     if not os.path.exists(CONFIG_FILE):
         print(f"❌ File {CONFIG_FILE} non trovato.")
@@ -164,11 +143,9 @@ def main():
         
         print(f"⏳ Analisi di {ticker}...")
         try:
-            # Utilizziamo yf.Ticker().history come in Kenzo per evitare problemi di MultiIndex
             tk = yf.Ticker(ticker)
             df = tk.history(period="1y", interval="1d", auto_adjust=True)
             
-            # Pulisce il MultiIndex se presente
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
                 
@@ -176,22 +153,34 @@ def main():
             print(f"📊 Scaricate {len(df)} candele per {ticker}")
             
             if len(df) < 31:
-                print(f"⚠️ Dati insufficienti per {ticker} (trovate {len(df)} candele, servono almeno 31)")
+                print(f"⚠️ Dati insufficienti per {ticker}")
                 continue
                 
             df = df.tail(LOOKBACK_CANDLES)
             
+            # Calcola score
             score, signals = calculate_indices_score(df)
             print(f"✅ Score calcolato per {ticker}: {score}")
             
-            update_history(ticker, float(df['Close'].iloc[-1]))
+            # 1. Genera la pagina HTML individuale
+            generate_web_page(ticker, desc, "indici", df, score, signals)
 
-            emoji_score = "🟢" if score > 0 else ("🔴" if score < 0 else "⚪")
-            url = "https://antoniotonti.github.io/agente_borsa/indici.html"
+            # 2. Salva nel DB per lo storico
+            save_previsione(
+                ticker=ticker, categoria="INDICI",
+                prezzo_emissione=float(df['Close'].iloc[-1]), 
+                score=score, 
+                direzione=direzione_da_score(score),
+                sub_scores={}
+            )
+            print(f"💾 {ticker}: salvato nel DB (score: {score:.3f})")
+
+            # 3. Prepara il messaggio Telegram
+            bullet = get_bullet(score)
+            url = f"https://antoniotonti.github.io/agente_borsa/indici/{ticker}.html"
             
-            # Struttura pulita per Telegram
             report_lines.append(f"🔹 [{ticker}]({url}) - *{desc}*")
-            report_lines.append(f"   ├ {emoji_score} Score: `{score:+d}`")
+            report_lines.append(f"   ├ {bullet} Score: `{score:.3f}`")
             report_lines.append(f"   └ Dettagli: {', '.join(signals[:2])}...")
             report_lines.append("")
             
@@ -210,8 +199,6 @@ def main():
     else:
         if not token or not chat_id:
             print("❌ Mancano TELEGRAM_BOT_TOKEN o TELEGRAM_CHAT_ID nei secrets di GitHub.")
-        if not report_lines:
-            print("❌ Nessun dato raccolto, messaggio non inviato.")
             
     print(f"\n🏁 Completato in {time.time() - start_time:.1f}s")
 
