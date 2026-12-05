@@ -1,39 +1,56 @@
 name: Analisi Indici
+
 on:
   schedule:
     # Esegue alle 13:05 ora italiana (11:05 UTC), dal Lunedì al Venerdì
     - cron: '5 11 * * 1-5'
-  workflow_dispatch: # Permette di avviarlo manualmente
+  workflow_dispatch: # Permette di avviarlo manualmente per test
+
+concurrency:
+  group: indices-agent
+  cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   run-indices:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v3
-        
+      - name: Checkout codice
+        uses: actions/checkout@v4
+
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.10'
-          
-      - name: Install dependencies
+
+      - name: Installa dipendenze
         run: |
-          pip install -r requirements.txt
-          
-      - name: Esegui agente indici
+          python -m pip install --upgrade pip
+          pip install yfinance pandas ta requests plotly
+
+      - name: Esegui Agente INDICI
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python agent_indices.py
-        
-      - name: Genera grafici HTML
+
+      - name: Genera Grafici HTML
         run: python generate_indices_charts.py
-        
-      - name: Commit e Push (salva storico e HTML)
+
+      - name: Commit e Push
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add data_state/indici_history.json docs/indici.html
-          git commit -m "auto: aggiornamento report indici [skip ci]" || echo "Nessuna modifica da committare"
-          git push
+          
+          # Aggiunge i file generati (storico JSON e pagina HTML)
+          git add data_state/indici_history.json docs/indici.html 2>/dev/null || true
+          
+          if ! git diff --staged --quiet; then
+            git commit -m "auto: aggiornamento report indici [skip ci]"
+            git pull --rebase origin main || true
+            git push origin main || (git pull --rebase origin main && git push origin main)
+          else
+            echo "Nessuna modifica da salvare."
+          fi
