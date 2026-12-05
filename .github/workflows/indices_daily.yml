@@ -4,7 +4,7 @@ on:
   schedule:
     # Esegue alle 13:05 ora italiana (11:05 UTC), dal Lunedì al Venerdì
     - cron: '5 11 * * 1-5'
-  workflow_dispatch: # Permette di avviarlo manualmente per test
+  workflow_dispatch: 
 
 concurrency:
   group: indices-agent
@@ -44,11 +44,11 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           
-          # Aggiunge i file generati (storico JSON e pagina HTML)
-          git add data_state/indici_history.json docs/indici.html 2>/dev/null || true
+          # Salva il DB, la pagina storica e la cartella degli indici singoli
+          git add indici_history.db docs/storico_indici.html docs/indici/ 2>/dev/null || true
           
           if ! git diff --staged --quiet; then
-            git commit -m "auto: aggiornamento report indici [skip ci]"
+            git commit -m "auto: aggiornamento indici [skip ci]"
             git pull --rebase origin main || true
             git push origin main || (git pull --rebase origin main && git push origin main)
           else
