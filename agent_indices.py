@@ -35,7 +35,6 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
     current_ema10 = ema10.iloc[-1]
     current_ma31 = ma31.iloc[-1]
     
-    # Partiamo da 0.5 (neutro) e aggiungiamo/sottraiamo 0.25 per ogni fattore
     score = 0.5
     signals = []
 
@@ -44,7 +43,7 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
     current_body = ha_body.iloc[-1]
     avg_body = ha_body.iloc[-30:].mean()
     
-    if current_body > avg_body:
+    if pd.notna(current_body) and pd.notna(avg_body) and current_body > avg_body:
         score += 0.25
         signals.append("🟢 HA Forza: Corpo > media 30gg (+25%)")
     else:
@@ -52,7 +51,7 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
         signals.append("🔴 HA Forza: Corpo < media 30gg (-25%)")
 
     # 2. Incrocio Medie (25%)
-    if current_ma31 > current_ema10:
+    if pd.notna(current_ma31) and pd.notna(current_ema10) and current_ma31 > current_ema10:
         score += 0.25
         signals.append("🟢 Trend: MA31 > EMA10 (+25%)")
     else:
@@ -65,31 +64,32 @@ def calculate_indices_score(df: pd.DataFrame) -> tuple:
     
     if list(last_3_colors) == ['green', 'green', 'green']:
         score += 0.25
-        signals.append("🟢 HA: 3 verdi consecutive (+25%)")
+        signals.append("🟢 HA Colore: 3 verdi consecutive (+25%)")
     elif list(last_3_colors) == ['red', 'red', 'red']:
         score -= 0.25
-        signals.append("🔴 HA: 3 rosse consecutive (-25%)")
+        signals.append("🔴 HA Colore: 3 rosse consecutive (-25%)")
     elif last_3_colors[-1] == 'green' and last_3_colors[-2] == 'red':
         score += 0.25
-        signals.append("🟢 HA: Cambio colore Rosso->Verde (+25%)")
+        signals.append("🟢 HA Colore: Cambio Rosso->Verde (+25%)")
     elif last_3_colors[-1] == 'red' and last_3_colors[-2] == 'green':
         score -= 0.25
-        signals.append("🔴 HA: Cambio colore Verde->Rosso (-25%)")
+        signals.append("🔴 HA Colore: Cambio Verde->Rosso (-25%)")
     else:
-        signals.append("⚪ HA: Nessun cambio (0%)")
+        signals.append("⚪ HA Colore: Nessun cambio (0%)")
 
     # 4. Prezzo vs Medie (25%)
-    if current_price > current_ema10 and current_price > current_ma31:
-        score += 0.25
-        signals.append("🟢 Prezzo: Sopra entrambe le medie (+25%)")
-    elif current_price < current_ema10 and current_price < current_ma31:
-        score -= 0.25
-        signals.append("🔴 Prezzo: Sotto entrambe le medie (-25%)")
-    else:
-        signals.append("⚪ Prezzo: In mezzo alle medie (0%)")
+    if pd.notna(current_price) and pd.notna(current_ema10) and pd.notna(current_ma31):
+        if current_price > current_ema10 and current_price > current_ma31:
+            score += 0.25
+            signals.append("🟢 Prezzo: Sopra entrambe le medie (+25%)")
+        elif current_price < current_ema10 and current_price < current_ma31:
+            score -= 0.25
+            signals.append("🔴 Prezzo: Sotto entrambe le medie (-25%)")
+        else:
+            signals.append("⚪ Prezzo: In mezzo alle medie (0%)")
 
-    # Clampiamo tra 0.0 e 1.0 per sicurezza
-    score = max(0.0, min(1.0, score))
+    # Clampiamo tra 0.001 e 0.999 per evitare blocchi visivi a 0.000
+    score = max(0.001, min(0.999, score))
     
     return round(score, 3), signals
 
@@ -135,7 +135,7 @@ def main():
         print("❌ Nessun indice trovato in titoli.csv con categoria 'INDICI'. Controlla il file!")
         return
 
-    report_lines = []
+    report_lines = ["📊 *Report Indici*\n"]
     
     for _, row in indici_df.iterrows():
         ticker = row['codice']
@@ -158,14 +158,11 @@ def main():
                 
             df = df.tail(LOOKBACK_CANDLES)
             
-            # Calcola score
             score, signals = calculate_indices_score(df)
             print(f"✅ Score calcolato per {ticker}: {score}")
             
-            # 1. Genera la pagina HTML individuale
             generate_web_page(ticker, desc, "indici", df, score, signals)
 
-            # 2. Salva nel DB per lo storico
             save_previsione(
                 ticker=ticker, categoria="INDICI",
                 prezzo_emissione=float(df['Close'].iloc[-1]), 
@@ -175,26 +172,32 @@ def main():
             )
             print(f"💾 {ticker}: salvato nel DB (score: {score:.3f})")
 
-            # 3. Prepara il messaggio Telegram
             bullet = get_bullet(score)
             url = f"https://antoniotonti.github.io/agente_borsa/indici/{ticker}.html"
             
+            # Formattazione stile ETF
             report_lines.append(f"🔹 [{ticker}]({url}) - *{desc}*")
             report_lines.append(f"   ├ {bullet} Score: `{score:.3f}`")
-            report_lines.append(f"   └ Dettagli: {', '.join(signals[:2])}...")
+            
+            # Inserisci tutti i dettagli (i 4 componenti)
+            for i, sig in enumerate(signals):
+                if i == len(signals) - 1:
+                    report_lines.append(f"   └ {sig}")
+                else:
+                    report_lines.append(f"   ├ {sig}")
+            
             report_lines.append("")
             
         except Exception as e:
             print(f"❌ Errore su {ticker}: {e}")
         time.sleep(0.5)
 
-    # Invio Telegram
     token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
     
-    if token and chat_id and report_lines:
+    if token and chat_id and len(report_lines) > 1:
         print("\n📩 Preparazione invio Telegram...")
-        message = "📊 *Report Indici*\n\n" + "\n".join(report_lines)
+        message = "\n".join(report_lines)
         send_telegram_message(token, chat_id, message)
     else:
         if not token or not chat_id:
